@@ -15,6 +15,11 @@ use std::time::{Duration, Instant, SystemTime};
 const SESSION: &str = "session.scraft";
 const ORIGIN: &str = "origin";
 const LOCK: &str = "lock";
+/// When the session file was last modified as the folder was written, in nanoseconds since 1970
+/// (empty when it didn't exist). A session file modified since then was saved after the autosave.
+/// File times can be several milliseconds coarse, so comparing them with the autosave's own time
+/// can't tell a save just before an autosave from one just after.
+const ORIGIN_MODIFIED: &str = "origin-modified";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
 /// While changes keep coming, the newest is written at most this often.
@@ -221,6 +226,8 @@ impl Autosave {
             copies.insert(src.id, (Arc::downgrade(audio), name));
         }
         let text = s.to_json().map_err(|err| EngineError::Io(err.to_string()))?;
+        let origin_modified = origin.and_then(modified_nanos).map(|n| n.to_string()).unwrap_or_default();
+        write_atomically(&self.dir.join(ORIGIN_MODIFIED), origin_modified.as_bytes())?;
         write_atomically(&self.dir.join(ORIGIN), origin.unwrap_or_default().as_bytes())?;
         write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
         for (_, name) in std::mem::replace(&mut self.copies, copies).into_values() {
@@ -241,6 +248,12 @@ impl Autosave {
         drop(self.lock.take());
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// When the file at `path` was last modified, in nanoseconds since 1970.
+fn modified_nanos(path: &str) -> Option<u128> {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    Some(modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos())
 }
 
 /// Unsaved work left behind in an autosave folder.
@@ -269,9 +282,14 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
         let origin_saved = origin.as_ref().and_then(|o| std::fs::metadata(o).and_then(|m| m.modified()).ok());
         let saved = std::fs::metadata(dir.join(SESSION)).and_then(|m| m.modified());
         let recording = dir.join(RECORDING).is_file();
+        // Folders from before ORIGIN_MODIFIED existed compare file times.
+        let saved_since = match std::fs::read_to_string(dir.join(ORIGIN_MODIFIED)) {
+            Ok(stamp) => origin.as_deref().and_then(modified_nanos).is_some_and(|now| stamp.trim().parse::<u128>().ok() != Some(now)),
+            Err(_) => matches!((&saved, origin_saved), (Ok(saved), Some(o)) if *saved <= o),
+        };
         drop(lock);
         match saved {
-            Ok(saved) if recording || origin_saved.is_none_or(|o| saved > o) => {
+            Ok(saved) if recording || !saved_since => {
                 let text = std::fs::read_to_string(dir.join(SESSION)).unwrap_or_default();
                 let named = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("name")?.as_str().map(str::to_string));
                 let name = named.unwrap_or_else(|| dir.file_name().unwrap_or_default().to_string_lossy().into_owned());
@@ -616,6 +634,36 @@ mod tests {
         assert_eq!(levels(&reopened), [0.5]);
         Autosave::create(&root, "Song").unwrap().discard();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// File times are several milliseconds coarse on Linux, so a session saved and then changed
+    /// within one tick left an autosave with the same time as the session file. It was taken for
+    /// an outdated one and deleted with the unsaved change.
+    #[test]
+    fn an_autosave_as_old_as_its_session_file_is_still_offered() {
+        let dir = folder("autosave-same-tick");
+        let path = dir.join("Song.scraft").to_string_lossy().into_owned();
+        let root = dir.join("Autosave");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = Engine::default();
+        crate::io::save_session(&mut e, &path).unwrap();
+        record(&mut e, 0.5);
+        let mut a = Autosave::create(&root, "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        let session = a.dir.join(SESSION);
+        drop(a);
+        let saved = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::File::options().write(true).open(&session).unwrap().set_modified(saved).unwrap();
+        let left = leftovers(&root);
+        assert_eq!(left.len(), 1);
+
+        // Saving the session afterwards still makes the autosave outdated, even within the same tick.
+        let mut r = Engine::default();
+        recover(&mut r, &left[0]).unwrap();
+        r.execute("session.save", &json!({})).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(saved + Duration::from_nanos(1)).unwrap();
+        assert!(leftovers(&root).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
