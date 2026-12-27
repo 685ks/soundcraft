@@ -166,6 +166,8 @@ const DIALOG_COMMANDS: &[&str] = &[
     "event.transpose",
     "edit.strip_silence",
     "clip.rename",
+    "track.batch_rename",
+    "clip.batch_rename",
 ];
 
 /// Shared menu hierarchy for egui and native desktop hosts.
@@ -202,6 +204,13 @@ pub fn tree() -> Vec<MenuNode> {
         insert_path(&mut roots, line);
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
+    // Batch rename (Pro Tools offers it from the track and clip name dialogs and lists).
+    for (menu, after) in [("Track", "Duplicate..."), ("Clip", "Rename...")] {
+        if let Some(m) = roots.iter_mut().find(|n| n.label == menu) {
+            let at = m.children.iter().position(|n| n.label == after).map_or(m.children.len(), |i| i + 1);
+            m.children.insert(at, MenuNode { label: "Batch Rename...".into(), path: format!("{menu} > Batch Rename..."), children: Vec::new() });
+        }
+    }
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
     if let Some(clip) = roots.iter_mut().find(|n| n.label == "Clip") {
         let at = clip.children.iter().position(|n| n.label == "Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
