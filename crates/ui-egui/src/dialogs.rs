@@ -28,6 +28,58 @@ pub enum Dialog {
     Session { frame_rate: String, bit_depth: String },
     ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
     SaveChanges { then: (String, Value) },
+    BatchRename(Box<BatchRenameForm>),
+}
+
+/// Track › Batch Rename… and Clip › Batch Rename…: the options, applied in order (replace, trim,
+/// add, number), with the current names of the targets for the preview.
+#[derive(Debug, Clone, Default)]
+pub struct BatchRenameForm {
+    pub clips: bool,
+    pub ids: Vec<u64>,
+    pub names: Vec<String>,
+    pub find: String,
+    pub replace: String,
+    pub match_case: bool,
+    pub clear: bool,
+    pub trim_start: u32,
+    pub trim_end: u32,
+    pub prefix: String,
+    pub suffix: String,
+    pub number: bool,
+    pub start: i64,
+    pub increment: i64,
+    pub before: bool,
+    pub separator: String,
+}
+
+impl BatchRenameForm {
+    fn command(&self) -> &'static str {
+        if self.clips { "clip.batch_rename" } else { "track.batch_rename" }
+    }
+
+    pub fn params(&self) -> Value {
+        let mut p = json!({
+            "find": self.find, "replace": self.replace, "matchCase": self.match_case, "clearExisting": self.clear,
+            "trimStart": self.trim_start, "trimEnd": self.trim_end, "prefix": self.prefix, "suffix": self.suffix,
+        });
+        if self.number {
+            p["number"] = json!({"start": self.start, "increment": self.increment, "place": if self.before { "before" } else { "after" }, "separator": self.separator});
+        }
+        p[if self.clips { "clips" } else { "tracks" }] = json!(self.ids);
+        p
+    }
+
+    /// The first few names as they would become, or why the options can't run.
+    fn preview(&self) -> std::result::Result<Vec<(String, String)>, String> {
+        let opts = soundcraft_engine::cmd::BatchRename::parse(self.command(), &self.params()).map_err(|e| {
+            let msg = e.to_string();
+            // The engine names the command; the dialog only needs the reason.
+            msg.split_once("`: ").map_or(msg.clone(), |(_, why)| why.to_string())
+        })?;
+        let max = if self.clips { 256 } else { 64 };
+        Ok(self.names.iter().take(4).enumerate().map(|(k, n)| (n.clone(), opts.apply(n, k, max))).collect())
+    }
 }
 
 #[derive(Default)]
@@ -60,6 +112,7 @@ impl Dialogs {
             Dialog::Session { .. } => "session",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
+            Dialog::BatchRename(_) => "batch_rename",
         })
     }
 
@@ -151,6 +204,31 @@ impl Dialogs {
             "file.score_setup" => {
                 let s = soundcraft_engine::score::ScoreSetup::from_session(e.session());
                 Dialog::ScoreSetup { title: s.title, composer: s.composer, bars_per_system: s.bars_per_system, show_track_names: s.show_track_names }
+            }
+            "track.batch_rename" | "clip.batch_rename" => {
+                let s = e.session();
+                let clips = id == "clip.batch_rename";
+                let (ids, names): (Vec<u64>, Vec<String>) = if clips {
+                    soundcraft_engine::cmd::clip_ids_param(e, &json!({}))
+                        .iter()
+                        .filter_map(|c| s.find_clip(*c).map(|(_, clip)| (clip.id.0, clip.name.clone())))
+                        .unzip()
+                } else {
+                    s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id)).map(|t| (t.id.0, t.name.clone())).unzip()
+                };
+                if ids.is_empty() {
+                    return false;
+                }
+                Dialog::BatchRename(Box::new(BatchRenameForm {
+                    clips,
+                    ids,
+                    names,
+                    match_case: true,
+                    start: 1,
+                    increment: 1,
+                    separator: " ".into(),
+                    ..BatchRenameForm::default()
+                }))
             }
             "clip.rename" => {
                 let target = soundcraft_engine::cmd::clip_ids_param(e, &json!({})).first().and_then(|id| e.session().find_clip(*id));
@@ -331,6 +409,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
+        Dialog::BatchRename(f) if f.clips => "Batch Clip Rename",
+        Dialog::BatchRename(_) => "Batch Track Rename",
     }
     .to_string();
     let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -537,6 +617,86 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                     if buttons(ui, "OK", enter) {
                         action = Some(("edit.fades_create".into(), json!({"shape": shape})));
+                    }
+                }
+                Dialog::BatchRename(f) => {
+                    ui.set_max_width(380.0);
+                    let f = &mut **f;
+                    egui::Grid::new("batch_rename").num_columns(2).spacing(vec2(8.0, 4.0)).show(ui, |ui| {
+                        ui.label(egui::RichText::new("Replace").font(bold(12.0)));
+                        ui.end_row();
+                        ui.label("Find");
+                        ui.text_edit_singleline(&mut f.find);
+                        ui.end_row();
+                        ui.label("Replace with");
+                        ui.text_edit_singleline(&mut f.replace);
+                        ui.end_row();
+                        ui.label("");
+                        ui.horizontal(|ui| {
+                            crate::widgets::checkbox(ui, &mut f.match_case, "Case sensitive");
+                            crate::widgets::checkbox(ui, &mut f.clear, "Clear existing name");
+                        });
+                        ui.end_row();
+                        ui.label(egui::RichText::new("Trim").font(bold(12.0)));
+                        ui.end_row();
+                        ui.label("Remove from start");
+                        ui.add(egui::DragValue::new(&mut f.trim_start).range(0..=256).suffix(" chars"));
+                        ui.end_row();
+                        ui.label("Remove from end");
+                        ui.add(egui::DragValue::new(&mut f.trim_end).range(0..=256).suffix(" chars"));
+                        ui.end_row();
+                        ui.label(egui::RichText::new("Add").font(bold(12.0)));
+                        ui.end_row();
+                        ui.label("Prefix");
+                        ui.text_edit_singleline(&mut f.prefix);
+                        ui.end_row();
+                        ui.label("Suffix");
+                        ui.text_edit_singleline(&mut f.suffix);
+                        ui.end_row();
+                        ui.label(egui::RichText::new("Numbering").font(bold(12.0)));
+                        ui.end_row();
+                        ui.label("");
+                        crate::widgets::checkbox(ui, &mut f.number, "Number the names");
+                        ui.end_row();
+                        if f.number {
+                            ui.label("Start at");
+                            ui.add(egui::DragValue::new(&mut f.start).range(-1_000_000_000..=1_000_000_000));
+                            ui.end_row();
+                            ui.label("Increment");
+                            ui.add(egui::DragValue::new(&mut f.increment).range(-1_000_000_000..=1_000_000_000));
+                            ui.end_row();
+                            ui.label("Separator");
+                            ui.text_edit_singleline(&mut f.separator);
+                            ui.end_row();
+                            ui.label("");
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut f.before, true, "Before name");
+                                ui.radio_value(&mut f.before, false, "After name");
+                            });
+                            ui.end_row();
+                        }
+                    });
+                    ui.separator();
+                    let preview = f.preview();
+                    match &preview {
+                        Ok(rows) => {
+                            for (old, new) in rows {
+                                ui.label(egui::RichText::new(format!("{old}  →  {new}")).small());
+                            }
+                            if f.names.len() > rows.len() {
+                                ui.label(
+                                    egui::RichText::new(format!("…and {} more", f.names.len() - rows.len()))
+                                        .small()
+                                        .color(Tokens::current().text_dim),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            ui.label(egui::RichText::new(e.as_str()).small().color(Tokens::current().text_dim));
+                        }
+                    }
+                    if buttons_enabled(ui, "OK", enter, preview.is_ok()) {
+                        action = Some((f.command().into(), f.params()));
                     }
                 }
                 Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {
@@ -821,6 +981,33 @@ mod tests {
         e.execute("edit.select", &json!({"clips": [clip.id.0]})).unwrap();
         assert!(d.open_for_command(&e, "clip.rename"));
         assert!(matches!(d.open, Some(Dialog::RenameClip { id, ref name }) if id == clip.id && *name == clip.name));
+    }
+
+    #[test]
+    fn batch_rename_dialog_previews_and_runs_for_the_selected_tracks() {
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let mut d = Dialogs::default();
+        e.execute("edit.select_none", &json!({})).unwrap();
+        assert!(!d.open_for_command(&e, "track.batch_rename"), "nothing selected");
+        let ids: Vec<u64> = e.session().tracks.iter().take(2).map(|t| t.id.0).collect();
+        e.execute("edit.select", &json!({"tracks": ids})).unwrap();
+        assert!(d.open_for_command(&e, "track.batch_rename"));
+        let Some(Dialog::BatchRename(mut f)) = d.open.take() else { panic!("no batch rename dialog") };
+        assert_eq!((f.clips, f.ids.clone()), (false, ids.clone()));
+        assert!(f.preview().is_err(), "no option set yet");
+        f.clear = true;
+        f.prefix = "Bus".into();
+        f.number = true;
+        let rows = f.preview().unwrap();
+        assert_eq!(rows.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["Bus 1", "Bus 2"]);
+        e.execute(f.command(), &f.params()).unwrap();
+        let names: Vec<String> = e.session().tracks.iter().take(2).map(|t| t.name.clone()).collect();
+        assert_eq!(names, ["Bus 1", "Bus 2"]);
+        // Clips: the selected clip.
+        let clip = e.session().tracks.iter().find_map(|t| t.clips().first().cloned()).unwrap();
+        e.execute("edit.select", &json!({"clips": [clip.id.0]})).unwrap();
+        assert!(d.open_for_command(&e, "clip.batch_rename"));
+        assert!(matches!(d.open, Some(Dialog::BatchRename(ref f)) if f.clips && f.ids == [clip.id.0]));
     }
 
     #[test]

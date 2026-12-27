@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 
 mod audio_midi;
 mod audiosuite;
+mod batch_rename;
 mod clap;
 mod clip;
 mod clip_list;
@@ -40,6 +41,7 @@ mod zoom_toggle;
 
 pub use file::bounce_job;
 
+pub use batch_rename::BatchRename;
 pub(crate) use edit::remember_selection;
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
@@ -112,6 +114,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(view::specs());
         v.extend(track::specs());
         v.extend(clip::specs());
+        v.extend(batch_rename::specs());
         v.extend(event::specs());
         v.extend(mix::specs());
         v.extend(options::specs());
